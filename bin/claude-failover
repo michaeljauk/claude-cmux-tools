@@ -1,0 +1,457 @@
+#!/bin/zsh
+# claude-failover: move a rate-limited Claude Code session to the next Claude account of
+# claude-router.
+#
+# Usage:
+#   claude-failover hook                     StopFailure hook (~/.claude/settings.json), JSON on stdin
+#   claude-failover init <account>           prepare the config dir of <account>, once per account
+#   claude-failover start <account> [--unpin-title] [--wait-pid <pid>] [args]
+#                                            run claude-router on <account> with claude args
+#   claude-failover status                   show each account: config dir, login, usage, last limit
+#
+# hook: when a turn ends with error=rate_limit, notes the limit for the session's account and opens
+#   a cmux tab next to the session's tab that runs
+#     claude-failover start <next> --wait-pid <pid> --resume <session> "<prompt>"
+#   through claude-handover, then force-closes the original tab (CCT_FAILOVER_CLOSE_ORIGINAL=true;
+#   that ends the original claude process and the hook itself, so it is the last step). The new
+#   tab waits for the original process to exit and continues the SAME session, so only one process
+#   ever writes the transcript. <next> is the first account after the current one in
+#   CCT_FAILOVER_ACCOUNTS that is prepared, logged in and has usage left. Usage comes live from
+#   Anthropic's usage endpoint (the source claude-hud shows): an account with a window at 100 % is
+#   out until that window resets. Without an answer from the endpoint, the reset noted at the
+#   account's last limit counts, else CCT_FAILOVER_COOLDOWN_HOURS after that limit. If no account
+#   is ready, nothing opens and nothing closes, so two exhausted accounts never hand a session back
+#   and forth. Without auto-close, or when the original process
+#   is not found in <config dir>/sessions/<pid>.json, the new tab continues a fork
+#   (--fork-session: new session id, same history) and both tabs stay valid. Fires once per limit:
+#   a second StopFailure within CCT_FAILOVER_REPEAT_MINUTES (10) does nothing, a later limit of the
+#   same session hands it over again. Skips subagents, headless (-p) runs and sessions outside cmux.
+#   CCT_DRY_RUN=1 prints the handover and close calls instead of running them (the limit is still
+#   noted; test with CCT_STATE_DIR=<scratch dir>).
+#   Log: ~/.local/state/claude-cmux-tools/failover.log
+#
+# init: creates the account's config dir and links settings.json, CLAUDE.md, skills, plugins, hooks
+#   and projects from ~/.claude. The account then has your instructions, hooks, plugins and memory,
+#   and finds the sessions of the other account for --resume. Seeds .claude.json so the first start
+#   shows no onboarding and trusts only the folders you already trusted. Credentials, history and
+#   org settings are not shared. Log in afterwards: CLAUDE_CONFIG_DIR=<dir> claude auth login
+#
+# start: exists because claude-handover's --cmd takes no VAR=value prefix. Same as
+#   CLAUDE_ACCOUNT=<account> claude-router [args]. --wait-pid first waits up to
+#   CCT_FAILOVER_WAIT_SECONDS (30) for that process to exit; if it still runs, it adds
+#   --fork-session so the two never write the same session. --unpin-title removes the tab's
+#   pinned name 5 s after claude starts, so Claude titles the tab itself again.
+
+setopt extended_glob
+config=${CCT_CONFIG:-$HOME/.config/claude-cmux-tools/config.zsh}
+state=${CCT_STATE_DIR:-$HOME/.local/state/claude-cmux-tools}
+main_dir=$HOME/.claude
+real=${CCT_CLAUDE_BIN:-$HOME/.local/bin/claude}
+shared=(settings.json CLAUDE.md skills plugins hooks projects)
+
+log() {
+  mkdir -p -m 700 $state
+  print -r -- "$(date '+%F %T') $*" >> $state/failover.log
+}
+
+mode=$1
+case $mode in
+  hook) input=$(cat) ;;   # read stdin before anything can fail
+  init|start|status) ;;
+  *) print -u2 "usage: claude-failover hook | init <account> | start <account> [claude args] | status"; exit 2 ;;
+esac
+
+if [[ ! -r $config ]]; then
+  [[ $mode == hook ]] && exit 0
+  print -u2 "claude-failover: no config at $config"
+  exit 2
+fi
+typeset -A CCT_ACCOUNTS CCT_BACKENDS
+typeset -a CCT_ROUTES CCT_FAILOVER_ACCOUNTS
+source $config
+
+is_account() { [[ $1 == [A-Za-z0-9_-]## ]] && (( ${+CCT_ACCOUNTS[$1]} )) }
+# Config dir of an account, resolved. An empty value in CCT_ACCOUNTS means ~/.claude.
+account_dir() { local d=${CCT_ACCOUNTS[$1]}; print -r -- ${${d:-$main_dir}:A} }
+# Login email of an account; empty when it is not logged in.
+account_email() {
+  local d=${CCT_ACCOUNTS[$1]}
+  if [[ -z $d ]]; then
+    env -u CLAUDE_CONFIG_DIR $real auth status --json 2>/dev/null
+  else
+    CLAUDE_CONFIG_DIR=$d $real auth status --json 2>/dev/null
+  fi | jq -r 'select(.loggedIn == true) | .email // "logged in"' 2>/dev/null
+}
+# Epoch of the last rate limit the hook saw on an account; 0 = none.
+last_limit() {
+  local t
+  [[ -r $state/limit-$1 ]] && t=$(<$state/limit-$1)
+  [[ $t == <-> ]] && print -r -- $t || print 0
+}
+
+# Keychain item with an account's Claude Code login. Claude Code names it after the config dir: the
+# plain name for ~/.claude, a sha256 prefix of the path for any other dir (as claude-hud reads it).
+keychain_service() {
+  local d=${${CCT_ACCOUNTS[$1]}:-$main_dir}
+  d=${d:a}
+  if [[ $d == ${main_dir:a} ]]; then
+    print -r -- "Claude Code-credentials"
+  else
+    print -r -- "Claude Code-credentials-$(print -rn -- $d | shasum -a 256 | cut -c1-8)"
+  fi
+}
+# Usage windows of an account from Anthropic's usage endpoint, as JSON {window: {utilization,
+# resets_at}}. Empty when there is no usable answer. The endpoint rate-limits (429 + Retry-After),
+# so an answer is cached for CCT_USAGE_CACHE_SECONDS (120), a 429 stops calls for 5 minutes, and a
+# failed call falls back to an answer up to CCT_USAGE_STALE_SECONDS (900) old: a reset time does
+# not move within its window. The token never leaves this function except to curl on stdin: not
+# on a command line, not in a log, not in the cache.
+account_usage() {
+  local cache=$state/usage-$1.json backoff=$state/usage-backoff-$1 t=$(date +%s) age=999999 b=0
+  [[ -r $cache ]] && age=$(( t - $(stat -f %m $cache) ))
+  if (( age < ${CCT_USAGE_CACHE_SECONDS:-120} )); then cat $cache; return; fi
+  [[ -r $backoff ]] && b=$(<$backoff)
+  [[ $b == <-> ]] || b=0
+  if (( b <= t )); then
+    local creds tok exp out code body
+    creds=$(security find-generic-password -s "$(keychain_service $1)" -w 2>/dev/null)
+    tok=$(jq -r '.claudeAiOauth.accessToken // empty' <<<$creds 2>/dev/null)
+    exp=$(jq -r '.claudeAiOauth.expiresAt // 0 | floor' <<<$creds 2>/dev/null)
+    creds=
+    if [[ -n $tok && $exp == <-> ]] && (( exp / 1000 > t )); then
+      out=$(print -r -- "Authorization: Bearer $tok" | curl -s -m ${CCT_USAGE_TIMEOUT:-8} -H @- \
+        -H 'anthropic-beta: oauth-2025-04-20' -H 'User-Agent: claude-failover' \
+        -w '\n%{http_code}' https://api.anthropic.com/api/oauth/usage 2>/dev/null)
+      tok=
+      code=${out##*$'\n'} body=${out%$'\n'*}
+      if [[ $code == 200 ]]; then
+        body=$(jq -c 'with_entries(select(.value | type == "object" and has("utilization")))' \
+          <<<$body 2>/dev/null)
+        if [[ -n $body ]]; then
+          mkdir -p -m 700 $state
+          (umask 077; print -r -- $body > $cache)
+          print -r -- $body
+          return
+        fi
+      elif [[ $code == 429 ]]; then
+        mkdir -p -m 700 $state
+        print -r -- $(( t + 300 )) > $backoff
+      fi
+    fi
+  fi
+  (( age < ${CCT_USAGE_STALE_SECONDS:-900} )) && cat $cache
+}
+# Epoch until which the usage endpoint says an account is out: the latest reset of a window at
+# 100 %, 0 when it has usage left. Empty when the endpoint gave no answer.
+live_blocked_until() {
+  local u=$(account_usage $1)
+  [[ -n $u ]] || return
+  jq -r '[.[] | select((.utilization // 0) >= 100) | .resets_at // empty
+      | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601] | max // 0 | floor' \
+    <<<$u 2>/dev/null
+}
+# Reset time from the limit message Claude Code wrote into the transcript, as an epoch: "resets 1pm
+# (Europe/Vienna)", "resets 11:50pm (…)" or, for the weekly limit, "resets Nov 11 at 1am (…)".
+# Empty when the last limit message has none of these forms.
+transcript_reset() {
+  [[ -r $1 ]] || return
+  local msg=$(tail -n 200 $1 | jq -r 'select(.type == "assistant" and .message.model == "<synthetic>")
+      | .message.content[0].text // empty' 2>/dev/null | grep -i 'limit' | tail -1)
+  [[ $msg =~ "resets (([A-Z][a-z]{2}) ([0-9]{1,2}) at )?([0-9]{1,2})(:([0-9]{2}))?([ap]m) \(([^)]+)\)" ]] \
+    || return
+  local tz=$match[8] hm="$match[4]:${match[6]:-00}:00${(U)match[7]}" t n=$(date +%s) y
+  if [[ -n $match[2] ]]; then
+    y=$(TZ=$tz date +%Y)
+    t=$(TZ=$tz date -j -f '%Y %b %d %I:%M:%S%p' "$y $match[2] $match[3] $hm" +%s 2>/dev/null)
+    [[ $t == <-> ]] && (( t < n - 86400 )) \
+      && t=$(TZ=$tz date -j -f '%Y %b %d %I:%M:%S%p' "$(( y + 1 )) $match[2] $match[3] $hm" +%s 2>/dev/null)
+  else
+    t=$(TZ=$tz date -j -f '%Y %m %d %I:%M:%S%p' "$(TZ=$tz date '+%Y %m %d') $hm" +%s 2>/dev/null)
+    [[ $t == <-> ]] && (( t <= n )) && t=$(( t + 86400 ))
+  fi
+  [[ $t == <-> ]] && print -r -- $t
+}
+# Epoch until which an account cannot take a session: live, else the reset noted at its last limit,
+# else CCT_FAILOVER_COOLDOWN_HOURS after that limit.
+blocked_until() {
+  local b=$(live_blocked_until $1)
+  if [[ $b == <-> ]]; then print -r -- $b; return; fi
+  [[ -r $state/until-$1 ]] && b=$(<$state/until-$1)
+  if [[ $b == <-> ]]; then print -r -- $b; return; fi
+  local h=${CCT_FAILOVER_COOLDOWN_HOURS:-5}
+  [[ $h == <-> ]] || h=5
+  print -r -- $(( $(last_limit $1) + h * 3600 ))
+}
+
+if [[ $mode == start ]]; then
+  is_account $2 || { print -u2 "claude-failover: account '$2' is not in CCT_ACCOUNTS ($config)"; exit 2; }
+  export CLAUDE_ACCOUNT=$2
+  shift 2
+  unpin=
+  if [[ $1 == --unpin-title ]]; then
+    unpin=1
+    shift
+  fi
+  if [[ $1 == --wait-pid ]]; then
+    pid=$2
+    shift 2
+    [[ $pid == <-> ]] || { print -u2 "claude-failover: --wait-pid needs a process id"; exit 2; }
+    wait=${CCT_FAILOVER_WAIT_SECONDS:-30}
+    [[ $wait == <-> ]] || wait=30
+    for (( n = 0; n < wait * 10; n++ )); do
+      kill -0 $pid 2>/dev/null || break
+      (( n == 0 )) && print "claude-failover: waiting for the original session (pid $pid) to exit…"
+      sleep 0.1
+    done
+    if kill -0 $pid 2>/dev/null; then
+      print -u2 "claude-failover: pid $pid still runs after ${wait}s, continuing a fork of the session instead"
+      set -- --fork-session "$@"
+    fi
+  fi
+  if [[ -n $unpin && -n $CMUX_SURFACE_ID ]]; then
+    # The tab shows a pinned copy of Claude's title. Unpin it once claude runs and titles the tab.
+    ucli=${CMUX_BUNDLED_CLI_PATH:-/Applications/cmux.app/Contents/Resources/bin/cmux}
+    ( sleep 5 && $ucli tab-action --action clear-name --tab $CMUX_SURFACE_ID ) >/dev/null 2>&1 </dev/null &!
+  fi
+  exec ${CCT_ROUTER_BIN:-$HOME/.local/bin/claude-router} "$@"
+fi
+
+if [[ $mode == status ]]; then
+  print -r -- "failover order: ${CCT_FAILOVER_ACCOUNTS:-off}  mode: ${CCT_FAILOVER_MODE:-send}  cooldown: ${CCT_FAILOVER_COOLDOWN_HOURS:-5}h"
+  for a in ${(ok)CCT_ACCOUNTS}; do
+    t=$(last_limit $a)
+    print -r -- "$a  $(account_dir $a)  ${$(account_email $a):-NOT LOGGED IN}  last limit: $( (( t )) && date -r $t '+%F %T' || print never)"
+    u=$(account_usage $a)
+    if [[ -n $u ]]; then
+      print -r -- "  usage: $(jq -r 'to_entries | map(select(.value.utilization != null)) | map("\(.key) \(.value.utilization // 0 | floor) %"
+          + (if .value.resets_at then " until " + (.value.resets_at | sub("\\.[0-9]+"; "")
+          | sub("\\+00:00$"; "Z") | fromdateiso8601 | strflocaltime("%a %d.%m. %H:%M")) else "" end))
+          | join(", ")' <<<$u 2>/dev/null)"
+    else
+      print -r -- "  usage: no answer from the usage endpoint (fallback: noted reset or ${CCT_FAILOVER_COOLDOWN_HOURS:-5} h cooldown)"
+    fi
+    b=$(blocked_until $a)
+    (( b > $(date +%s) )) && print -r -- "  out of usage until $(date -r $b '+%F %T')"
+  done
+  exit 0
+fi
+
+if [[ $mode == init ]]; then
+  account=$2
+  is_account $account || { print -u2 "claude-failover: account '$account' is not in CCT_ACCOUNTS ($config)"; exit 2; }
+  bdir=${CCT_ACCOUNTS[$account]}
+  if [[ -z $bdir || ${bdir:A} == ${main_dir:A} ]]; then
+    print "ok      $account uses $main_dir itself, nothing to prepare"
+    exit 0
+  fi
+  [[ $bdir == /* ]] || { print -u2 "claude-failover: config dir '$bdir' is not an absolute path"; exit 2; }
+  mkdir -p -m 700 $bdir
+  for item in $shared; do
+    src=$main_dir/$item dst=$bdir/$item
+    [[ -e $src ]] || continue
+    if [[ -L $dst && $(readlink $dst) == $src ]]; then
+      print "ok      $dst -> $src"
+    elif [[ -e $dst || -L $dst ]]; then
+      print -u2 "skipped $dst exists and is not a link to $src"
+    else
+      ln -s $src $dst && print "linked  $dst -> $src"
+    fi
+  done
+  if [[ ! -e $bdir/.claude.json ]]; then
+    (umask 077; jq '{hasCompletedOnboarding: true, theme: (.theme // "dark"),
+        projects: ((.projects // {}) | with_entries(select(.value.hasTrustDialogAccepted == true)
+          | .value = {hasTrustDialogAccepted: true}))}' $HOME/.claude.json > $bdir/.claude.json) \
+      && print "seeded  $bdir/.claude.json (onboarding done, trusted folders)"
+  else
+    print "ok      $bdir/.claude.json exists"
+  fi
+  email=$(account_email $account)
+  if [[ -n $email ]]; then
+    print "ok      logged in as $email"
+  else
+    print "next    log in once: CLAUDE_CONFIG_DIR=$bdir claude auth login"
+  fi
+  exit 0
+fi
+
+# --- hook ------------------------------------------------------------------------------------
+field() { jq -r --arg k $1 '.[$k] // empty' <<<$input 2>/dev/null }
+[[ $(field hook_event_name) == StopFailure && $(field error) == rate_limit ]] || exit 0
+session=$(field session_id)
+[[ $session == [0-9a-f](#c8)-[0-9a-f](#c4)-[0-9a-f](#c4)-[0-9a-f](#c4)-[0-9a-f](#c12) ]] \
+  || { log "skip: bad session id '$session'"; exit 0; }
+
+accounts=($CCT_FAILOVER_ACCOUNTS)
+(( $#accounts >= 2 )) || exit 0
+for a in $accounts; do
+  is_account $a || { log "skip $session: CCT_FAILOVER_ACCOUNTS names '$a', which is not in CCT_ACCOUNTS"; exit 0; }
+done
+hours=${CCT_FAILOVER_COOLDOWN_HOURS:-5}
+[[ $hours == <-> ]] || { log "skip $session: CCT_FAILOVER_COOLDOWN_HOURS '$hours' is not a whole number"; exit 0; }
+
+# The session's account: the one whose config dir the session runs in.
+here=${${CLAUDE_CONFIG_DIR:-$main_dir}:A}
+current=
+for a in $accounts; do
+  [[ $(account_dir $a) == $here ]] && { current=$a; break; }
+done
+[[ -n $current ]] || { log "skip $session: $here is not the config dir of a failover account"; exit 0; }
+
+# Note the limit before any other skip: a subagent or headless run on this account hit it too.
+now=$(date +%s)
+mkdir -p -m 700 $state
+print -r -- $now > $state/limit-$current
+# The account's reset: live from the usage endpoint, else from the limit message in the transcript,
+# else CCT_FAILOVER_COOLDOWN_HOURS from now. Noted, so later handovers know it without the endpoint.
+blocked=$(live_blocked_until $current)
+[[ $blocked == <-> ]] && (( blocked > now )) || blocked=$(transcript_reset $(field transcript_path))
+[[ $blocked == <-> ]] && (( blocked > now )) || blocked=$(( now + hours * 3600 ))
+print -r -- $blocked > $state/until-$current
+log "limit $session: $current is out of usage until $(date -r $blocked '+%F %T')"
+
+[[ -z $(field agent_id) ]] || exit 0
+[[ $CLAUDE_CODE_ENTRYPOINT == cli ]] || { log "skip $session: not interactive ($CLAUDE_CODE_ENTRYPOINT)"; exit 0; }
+[[ -n $CMUX_WORKSPACE_ID ]] || { log "skip $session: not in cmux"; exit 0; }
+
+# The next ready account after the current one, in list order.
+i=${accounts[(ie)$current]}
+target=
+for (( n = 1; n < $#accounts; n++ )); do
+  a=${accounts[$(( (i - 1 + n) % $#accounts + 1 ))]}
+  b=$(blocked_until $a)
+  if (( b > now )); then
+    log "pass $session: $a is out of usage until $(date -r $b '+%F %T')"
+    continue
+  fi
+  d=${CCT_ACCOUNTS[$a]}
+  if [[ -n $d && ! -e $d/projects ]]; then
+    log "pass $session: run 'claude-failover init $a' first"
+    continue
+  fi
+  if [[ -z $(account_email $a) ]]; then
+    log "pass $session: $a is not logged in"
+    continue
+  fi
+  target=$a
+  break
+done
+if [[ -z $target ]]; then
+  # No account is free: wake this tab at the earliest reset of any account and continue it there,
+  # so an unattended session does not sit at its limit until someone types. If the session's own
+  # account is still out by then, that next limit hands it over to the account that reset.
+  wake=0
+  for a in $accounts; do
+    b=$(blocked_until $a)
+    [[ $b == <-> ]] && (( b > now )) && (( wake == 0 || b < wake )) && wake=$b
+  done
+  (( wake > now )) || wake=$(( now + 600 ))
+  wake=$(( wake + ${CCT_FAILOVER_WAKE_SLACK:-120} ))
+  pidf=$state/wake-$session.pid
+  wcli=${CMUX_BUNDLED_CLI_PATH:-/Applications/cmux.app/Contents/Resources/bin/cmux}
+  msg=${CCT_FAILOVER_WAKE_PROMPT:-"The Claude accounts were out of usage and have reset. Continue the task from where the last turn stopped. First check which subagents, shells and servers died on the limit and restart only what died."}
+  if [[ -r $pidf ]] && kill -0 $(<$pidf) 2>/dev/null; then
+    log "skip $session: on $current, no account is ready, wake already set"
+  elif [[ -z $CMUX_SURFACE_ID ]]; then
+    log "skip $session: on $current, no account is ready, no tab to wake"
+  elif [[ -n $CCT_DRY_RUN ]]; then
+    print -r -- "wake $session at $(date -r $wake '+%F %T'): $wcli send --surface $CMUX_SURFACE_ID <prompt>, send-key Enter"
+  else
+    # setsid: the waiter must outlive this hook and the claude process group.
+    nohup perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' zsh -fc \
+      'sleep $1 && "$2" send --surface "$3" "$4" && sleep 1 && "$2" send-key --surface "$3" Enter' \
+      wake $(( wake - now )) $wcli $CMUX_SURFACE_ID $msg >/dev/null 2>&1 </dev/null &!
+    print -r -- $! > $pidf
+    log "wait $session: on $current, no account is ready, continuing in tab $CMUX_SURFACE_ID at $(date -r $wake '+%F %T')"
+  fi
+  exit 0
+fi
+
+# Resume from the folder the session started in: Claude Code keys sessions by that folder.
+transcript=$(field transcript_path)
+cwd=
+[[ -r $transcript ]] && cwd=$(grep -m1 '"cwd":' $transcript | jq -r '.cwd // empty' 2>/dev/null)
+[[ -d $cwd ]] || cwd=$(field cwd)
+[[ -d $cwd ]] || { log "skip $session: no folder"; exit 0; }
+
+# One handover per limit, not per session. A marker younger than CCT_FAILOVER_REPEAT_MINUTES means
+# this limit was handled already; an older one is from an earlier limit (each account's reset time
+# stops a ping-pong). Markers of earlier versions are empty: their file time counts.
+marker=$state/failover-$session.done
+mins=${CCT_FAILOVER_REPEAT_MINUTES:-10}
+[[ $mins == <-> ]] || mins=10
+if [[ -e $marker ]]; then
+  m=$(<$marker)
+  [[ $m == <-> ]] || m=$(stat -f %m $marker 2>/dev/null)
+  [[ $m == <-> ]] || m=0
+  (( now - m < mins * 60 )) && exit 0
+  rm -f -- $marker
+fi
+if ! (set -o noclobber; print -r -- $now > $marker) 2>/dev/null; then
+  exit 0   # another run of this hook handles the same limit
+fi
+prompt=$state/failover-$session.prompt
+print -r -- ${CCT_FAILOVER_PROMPT:-Continue the task from where the last turn stopped.} > $prompt
+chmod 600 $prompt
+
+# The original tab: closed after a successful handover, so the session does not run twice.
+close=
+if [[ $CCT_FAILOVER_CLOSE_ORIGINAL == true \
+  && $CMUX_SURFACE_ID == [0-9A-Fa-f](#c8)-[0-9A-Fa-f](#c4)-[0-9A-Fa-f](#c4)-[0-9A-Fa-f](#c4)-[0-9A-Fa-f](#c12) ]]; then
+  close=$(jq -nc --arg ws $CMUX_WORKSPACE_ID --arg s $CMUX_SURFACE_ID \
+    '{workspace_id: $ws, surface_id: $s, force: true}')
+fi
+cli=${CMUX_BUNDLED_CLI_PATH:-/Applications/cmux.app/Contents/Resources/bin/cmux}
+
+# The original claude process, from Claude Code's registry <config dir>/sessions/<pid>.json. Only
+# when its tab gets closed may the new tab continue the same session (after the process exited);
+# otherwise the new tab continues a fork.
+pid=
+if [[ -n $close ]]; then
+  for f in ${CLAUDE_CONFIG_DIR:-$main_dir}/sessions/<->.json(N); do
+    p=$(jq -r --arg s $session 'select(.sessionId == $s) | .pid // empty' $f 2>/dev/null)
+    [[ $p == <-> ]] && kill -0 $p 2>/dev/null && { pid=$p; break; }
+  done
+fi
+if [[ -n $pid ]]; then
+  resume="--wait-pid $pid --resume $session"
+else
+  resume="--resume $session --fork-session"
+fi
+
+# Tab title: the new tab keeps the old tab's title. Claude Code titles its tab itself (the /rename
+# title, else its AI title); the new tab shows that title pinned only until claude runs there
+# (start --unpin-title), so Claude's own title updates show again. A name pinned on the old tab by
+# hand or with claude-handover --title is not Claude's title: the new tab keeps it pinned.
+ctitle=
+if [[ -r $transcript ]]; then
+  ctitle=$(grep '"custom-title"' $transcript | tail -1 | jq -r '.customTitle // empty' 2>/dev/null)
+  [[ -n $ctitle ]] || ctitle=$(grep '"ai-title"' $transcript | tail -1 | jq -r '.aiTitle // empty' 2>/dev/null)
+fi
+old=
+[[ -n $CMUX_SURFACE_ID ]] && old=$($cli --json --id-format uuids tree --workspace $CMUX_WORKSPACE_ID 2>/dev/null \
+  | jq -r --arg s $CMUX_SURFACE_ID 'first(.. | objects | select(.id? == $s) | .title // empty)' 2>/dev/null)
+title=$ctitle unpin=
+[[ -n $title ]] && unpin=--unpin-title
+# Claude's title may carry a status glyph in front.
+if [[ -n $old && $old != $ctitle && $old != (?|??)" "${(b)ctitle} ]]; then
+  title=$old unpin=
+fi
+args=($prompt --cwd $cwd)
+[[ -n $title ]] && args+=(--title $title)
+args+=(--cmd "${0:A} start $target $unpin $resume")
+[[ $CCT_FAILOVER_MODE == prefill ]] && args+=(--prefill)
+
+if [[ -n $CCT_DRY_RUN ]]; then
+  print -r -- claude-handover ${(q-)args}
+  [[ -n $close ]] && print -r -- cmux rpc surface.close ${(q-)close}
+  rm -f -- $marker $prompt
+  exit 0
+fi
+out=$(${CCT_HANDOVER_BIN:-$HOME/.local/bin/claude-handover} $args 2>&1)
+log "handover $session $current -> $target ($CCT_FAILOVER_MODE, $cwd): $out"
+if [[ -n $close && $out == OK* ]]; then
+  # Log first: closing the tab ends this hook too.
+  log "close $session: original tab $CMUX_SURFACE_ID"
+  $cli rpc surface.close $close >/dev/null 2>&1 || log "close $session: surface.close failed"
+fi
+exit 0

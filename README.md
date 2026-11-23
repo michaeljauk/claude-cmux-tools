@@ -1,12 +1,13 @@
 # claude-cmux-tools
 
-Three small zsh scripts for people who run [Claude Code](https://code.claude.com) in
+Four small zsh scripts for people who run [Claude Code](https://code.claude.com) in
 [cmux](https://cmux.com) on macOS:
 
 | Script | What it does |
 |---|---|
 | `bin/claude-router` | Picks a Claude Code account (`CLAUDE_CONFIG_DIR`) from the cmux workspace, the folder or the git remote, then runs `claude`. Work repos use the work account, everything else uses the personal one. |
 | `bin/claude-handover` | Opens a new cmux tab and starts Claude Code there with a prompt from a file. It can send the prompt at once, or put it on the tab's shell line for you to finish. |
+| `bin/claude-failover` | A Claude Code hook. When a session hits a usage limit, it continues the same session on your next Claude account in a new cmux tab. If no account has usage left, it continues the session in its own tab once the first account resets. |
 | `raycast/claude-from-context.sh` | A Raycast hotkey. It takes the Linear issue, GitHub PR, web page or window in front of you and opens a cmux tab with `claude "Context: … - "` on the shell line. You type your instructions and press Enter. If a tab for that issue or PR already exists, it focuses that tab instead. |
 
 They are personal tooling, shared as is. Expect to read and adapt them.
@@ -18,6 +19,8 @@ They are personal tooling, shared as is. Expect to read and adapt them.
 - Claude Code with the native installer (`~/.local/bin/claude`), tested with 2.1.317
 - Raycast, for the hotkey only
 - Optional: [`gh`](https://cli.github.com), logged in. Without it, issues and PRs are not linked.
+- claude-failover: two or more Claude subscription logins. Tested with Claude Code 2.1.330 and
+  cmux 0.65.2. It also uses `curl`, `perl` and `shasum`, which come with macOS.
 
 ## Install
 
@@ -25,7 +28,7 @@ They are personal tooling, shared as is. Expect to read and adapt them.
 git clone https://github.com/michaeljauk/claude-cmux-tools ~/tech/claude-cmux-tools
 mkdir -p ~/.config/claude-cmux-tools
 cp ~/tech/claude-cmux-tools/config.example.zsh ~/.config/claude-cmux-tools/config.zsh
-ln -s ~/tech/claude-cmux-tools/bin/claude-router ~/tech/claude-cmux-tools/bin/claude-handover ~/.local/bin/
+ln -s ~/tech/claude-cmux-tools/bin/claude-{router,handover,failover} ~/.local/bin/
 ```
 
 Edit `~/.config/claude-cmux-tools/config.zsh`. Every setting is described in that file.
@@ -45,7 +48,8 @@ Edit `~/.config/claude-cmux-tools/config.zsh`. Every setting is described in tha
 Check a route without starting Claude: `CCT_DRY_RUN=1 claude-router`.
 To force an account for one run, use `CLAUDE_ACCOUNT=work claude`.
 
-The router only picks an account. It does not switch accounts when one hits a usage limit.
+The router only picks an account. It does not switch accounts when one hits a usage limit:
+[claude-failover](#claude-failover) does that.
 
 #### API backends
 
@@ -82,7 +86,116 @@ cmux cannot set a shell's input line from outside, so the script types one `sour
 line into the new tab. The launcher clears the screen, sets up the widget and deletes itself.
 
 Inside cmux, the tab opens next to the calling tab. Outside cmux it opens in the focused
-workspace, and that needs password mode (next section).
+workspace, and that needs password mode (see [Raycast hotkey](#raycast-hotkey)).
+
+### claude-failover
+
+When a session ends a turn on a usage limit, `claude-failover` continues the **same session** on
+the next Claude account, in a new cmux tab next to the old one, and closes the old tab. It runs as
+a Claude Code `StopFailure` hook and starts the session through `claude-handover` and
+`claude-router`. It works with or without `alias claude=claude-router`.
+
+#### Set it up
+
+1. Have two or more accounts in `CCT_ACCOUNTS` (see [claude-router](#claude-router)) and list
+   the ones a session may move between in `CCT_FAILOVER_ACCOUNTS`, for example
+   `(personal work)`. Set `CCT_SHARE_MCP=true`, so a moved session keeps its MCP servers.
+2. Prepare each account that does not use `~/.claude`, once:
+
+   ```sh
+   claude-failover init work
+   CLAUDE_CONFIG_DIR=~/.claude-work claude auth login
+   ```
+
+   `init` links `settings.json`, `CLAUDE.md`, `skills`, `plugins`, `hooks` and `projects` from
+   `~/.claude` into the account's folder. The account then has your instructions, hooks and
+   memory, and it finds the other accounts' sessions for `--resume`. It also writes a
+   `.claude.json` that skips onboarding and trusts the folders you already trust. Logins, history
+   and org settings stay per account. If the folder already has its own `settings.json`, `init`
+   leaves it alone: register the hook there too.
+3. Register the hook in `~/.claude/settings.json`:
+
+   ```json
+   {
+     "hooks": {
+       "StopFailure": [
+         {
+           "matcher": "rate_limit",
+           "hooks": [{ "type": "command", "command": "$HOME/.local/bin/claude-failover hook", "timeout": 30 }]
+         }
+       ]
+     }
+   }
+   ```
+
+4. Check each account's login, usage and reset time: `claude-failover status`.
+
+#### What happens on a limit
+
+```mermaid
+flowchart TD
+    A["Turn ends on a usage limit<br/>StopFailure, error = rate_limit"] --> B["Find the session's account<br/>from CLAUDE_CONFIG_DIR"]
+    B --> C["Note until when that account is out:<br/>1. Anthropic usage endpoint<br/>2. reset time in the limit message<br/>3. now + CCT_FAILOVER_COOLDOWN_HOURS"]
+    C --> D{"Subagent, headless -p run<br/>or outside cmux?"}
+    D -- yes --> S["Stop. The limit stays noted."]
+    D -- no --> E{"Next account in the ring:<br/>has usage left, is prepared<br/>and logged in?"}
+    E -- "none ready" --> W["Waiter: at the earliest reset + 2 min,<br/>type the wake prompt into the same tab"]
+    W -. "still out on its account:<br/>next limit hands it over" .-> A
+    E -- found --> F{"This limit already handled<br/>in the last 10 min?"}
+    F -- yes --> S
+    F -- no --> G["claude-handover opens a new tab next to the old one:<br/>claude-failover start NEXT<br/>--wait-pid PID --resume ID"]
+    G --> H["Force-close the old tab:<br/>the old claude process ends"]
+    H --> I["New tab waits up to 30 s for PID to exit,<br/>then claude-router runs claude on NEXT:<br/>claude --resume ID + failover prompt"]
+    I -. "PID still runs after 30 s" .-> J["Add --fork-session:<br/>new session id, same history"]
+```
+
+- **Same session, one writer.** The new tab waits for the old `claude` process to exit before it
+  resumes, so only one process writes the transcript. It finds that process in
+  `<config dir>/sessions/<pid>.json`. If it cannot find it, or `CCT_FAILOVER_CLOSE_ORIGINAL` is
+  `false`, it continues a fork instead.
+- **Tab and folder.** The new tab starts in the folder the session started in (Claude Code files
+  sessions under that folder) and keeps the old tab's title. A title that Claude Code set (its AI
+  title or a `/rename`) is pinned only until claude runs in the new tab, so Claude keeps updating
+  it. A name pinned by hand or with `claude-handover --title` stays pinned.
+- **Once per limit.** A second `StopFailure` for the same limit within 10 minutes does nothing. A
+  later limit of the same session hands it over again.
+- **Usage source.** Anthropic's usage endpoint for subscription logins
+  (`api.anthropic.com/api/oauth/usage`). An account with a window at 100 % is out until that
+  window resets, so a full weekly window blocks it until the weekly reset. Answers are cached for
+  2 minutes, and a 429 from the endpoint pauses calls for 5 minutes. The OAuth token comes from
+  the account's Keychain item and goes only to that endpoint, on curl's stdin; it is never logged
+  or cached.
+
+#### Which account comes next
+
+`CCT_FAILOVER_ACCOUNTS` is a ring. A session moves only when it hits a limit, and it always moves
+to the next account in the ring that has usage left. With `(personal work)`:
+
+| Event | Session runs on |
+|---|---|
+| `personal` hits its limit, `work` has usage → handover | `work` |
+| `work` hits its limit, `personal` has reset by now → handover | `personal` |
+| `personal` hits its limit, `work` is still out → waiter set for the earliest reset | `personal`, paused |
+| wake prompt typed, `personal` is still out → limit → `work` has reset → handover | `work` |
+
+- There is no early switch back. If the first account resets while the session still has usage
+  on the second one, the session stays on the second one until its next limit.
+- The first account in the list has no priority. With three or more accounts, a session moves to
+  the next one in the ring, not back to the first.
+- A limited account is out until its reset, so two exhausted accounts never hand a session back
+  and forth.
+
+#### Test it
+
+```sh
+# Inside a cmux tab: prints the handover and close calls instead of running them.
+print -r -- "{\"hook_event_name\":\"StopFailure\",\"error\":\"rate_limit\",\"session_id\":\"$(uuidgen | tr A-Z a-z)\",\"cwd\":\"$PWD\"}" \
+  | CCT_DRY_RUN=1 CCT_STATE_DIR=/tmp/cct-test CLAUDE_CODE_ENTRYPOINT=cli claude-failover hook
+```
+
+`claude -p` exits before Claude Code runs a `StopFailure` hook, so test a real limit in an
+interactive session. The log and the noted limits are in `~/.local/state/claude-cmux-tools/`
+(`failover.log`, `limit-<account>`, `until-<account>`, `usage-<account>.json`).
 
 ### Raycast hotkey
 
@@ -165,6 +278,17 @@ CCT_DRY_RUN=1 CCT_SHOT=/tmp/x.png CCT_SHOT_APP=Outlook CCT_SHOT_TITLE="Inbox •
 - **Linear views and projects:** ⌘⇧, copies nothing there. The window then gets a screenshot.
 - **The shell line is one zsh line.** For a line break in your text, use the usual zsh means
   (Alt+Enter or `\` + Enter, depending on your setup).
+- **Failover moves your work to another account.** The transcript goes with the session, and
+  `init` shares memory and all sessions between the accounts. Do not put a work account and a
+  personal one in `CCT_FAILOVER_ACCOUNTS` unless your organization allows that.
+- **The usage endpoint is not documented.** If it changes, the hook falls back to the reset time
+  in Claude Code's limit message, then to `CCT_FAILOVER_COOLDOWN_HOURS`.
+- **Closing the old tab can fail.** Both tabs then run, and the new one continues a fork after
+  30 s. Look for a duplicate tab after a failover.
+- **The first turn on the next account is expensive.** Its prompt cache is cold, so it reads the
+  whole context again.
+- **Failover needs cmux and an interactive session.** Headless runs and subagents only note the
+  limit.
 
 ## License
 

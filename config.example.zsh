@@ -50,6 +50,43 @@ typeset -A CCT_BACKENDS=(
 # one, for example c.
 # CCT_CLAUDE_CMD=claude
 
+# --- claude-failover (StopFailure hook, see README) -----------------------------------------
+
+# Accounts a rate-limited session may move to, as a ring in this order. When a session ends a
+# turn on a usage limit, the hook continues it in a new cmux tab on the next account of this list
+# that has usage left. Names come from CCT_ACCOUNTS; backends are not supported. Fewer than two
+# names = failover off. Only list accounts that may see each other's work: the session's
+# transcript moves with it.
+CCT_FAILOVER_ACCOUNTS=()
+# CCT_FAILOVER_ACCOUNTS=(personal work)
+
+# Used only when the usage endpoint gives no answer and the limit message names no reset time:
+# an account then counts as out of usage for this many hours after its limit.
+CCT_FAILOVER_COOLDOWN_HOURS=5
+
+# send    = the new tab starts the session at once
+# prefill = the new tab shows the command; you press Enter to start it
+CCT_FAILOVER_MODE=send
+
+# true  = once the new tab is open, close the rate-limited tab. The new tab waits for the old
+#         claude process to exit and continues the SAME session id.
+# false = keep both tabs. The new tab continues a fork (new session id, same history).
+CCT_FAILOVER_CLOSE_ORIGINAL=true
+
+# First message of the session on the next account.
+CCT_FAILOVER_PROMPT="The previous Claude account hit its usage limit, so this session continues on another account. Continue the task from where the last turn stopped."
+
+# Message typed into the same tab when no account had usage left and the first one has reset.
+# CCT_FAILOVER_WAKE_PROMPT="The Claude accounts were out of usage and have reset. Continue the task from where the last turn stopped."
+
+# Tuning, defaults shown:
+# CCT_FAILOVER_WAIT_SECONDS=30     new tab waits this long for the old process, then forks
+# CCT_FAILOVER_REPEAT_MINUTES=10   a 2nd StopFailure of the same limit in this time does nothing
+# CCT_FAILOVER_WAKE_SLACK=120      seconds after the reset before the wake prompt is typed
+# CCT_USAGE_CACHE_SECONDS=120      how long an answer of the usage endpoint is reused
+# CCT_USAGE_STALE_SECONDS=900      max age of a cached answer when the endpoint fails
+# CCT_USAGE_TIMEOUT=8              curl timeout for the usage endpoint, in seconds
+
 # --- Raycast "Claude from Context" ---------------------------------------------------------
 
 # Where a Linear issue or GitHub PR opens.
