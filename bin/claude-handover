@@ -97,6 +97,11 @@ if [[ $(head -c 1 -- $prompt_file) == - ]]; then
   print -u2 "claude-handover: prompt starts with '-', claude would read it as an option"
   exit 1
 fi
+# Warn only: a brief should say which steps a script does the same way every time and which need a model.
+# Scripted steps are cheaper and repeatable; the model only decides, judges and writes.
+if ! grep -qiE 'determinis' $prompt_file; then
+  print -u2 'claude-handover: warning: prompt does not name the deterministic part: say which steps a script does and which need a model.'
+fi
 
 prompt_file=${prompt_file:A} cwd=${cwd:A}
 mkdir -p -m 700 $dir
