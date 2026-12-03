@@ -74,6 +74,42 @@ pick_account() {
   print -r -- ${CCT_DEFAULT_ACCOUNT:?set CCT_DEFAULT_ACCOUNT in $config}
 }
 
+# True when cmux's Claude wrapper already ran: its hook settings are in the args. That happens when
+# cmux starts the tab itself with automation.claudeBinaryPath set to this file.
+has_cmux_hook_settings() {
+  local arg value next=false
+  for arg in "$@"; do
+    if [[ $next == true ]]; then
+      value=$arg next=false
+    elif [[ $arg == --settings ]]; then
+      next=true; continue
+    elif [[ $arg == --settings=* ]]; then
+      value=${arg#--settings=}
+    else
+      continue
+    fi
+    [[ $value == *'"__cmux":{"managed":"claude-hooks"'* || $value == *'hooks feed --source claude'* ]] \
+      && return 0
+    [[ -f $value ]] && grep -Fq -e '"__cmux":{"managed":"claude-hooks"' -e 'hooks feed --source claude' \
+      $value 2>/dev/null && return 0
+  done
+  return 1
+}
+
+# Start claude. Inside a cmux tab it goes through cmux's Claude wrapper, as a plain `claude` typed
+# there would: the wrapper adds cmux's hooks (--settings) and a session id. Without them cmux can't
+# deliver `cmux agent message` to the session, shows none of its prompts in the Feed and keeps no
+# restore record for it; `alias claude=claude-router` skips the wrapper otherwise.
+# CCT_NO_CMUX_WRAPPER=1 turns this off.
+run_claude() {
+  local cwrap=${CMUX_BUNDLED_CLI_PATH:-/Applications/cmux.app/Contents/Resources/bin/cmux}
+  cwrap=${cwrap:h}/cmux-claude-wrapper
+  if [[ -n $CMUX_SURFACE_ID && -z $CCT_NO_CMUX_WRAPPER && -x $cwrap ]] && ! has_cmux_hook_settings "$@"; then
+    CMUX_CUSTOM_CLAUDE_PATH=$real exec $cwrap "$@"
+  fi
+  exec $real "$@"
+}
+
 # Claude Code keys project config by git root; a worktree counts as its main repo.
 project_key() {
   local common=$(git -C "$PWD" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
@@ -124,7 +160,8 @@ fi
 
 if [[ -z $dir ]]; then
   # Clear an inherited value so the default account really uses ~/.claude.
-  exec env -u CLAUDE_CONFIG_DIR $real "$@"
+  unset CLAUDE_CONFIG_DIR
+  run_claude "$@"
 fi
 
 export CLAUDE_CONFIG_DIR=$dir
@@ -143,6 +180,6 @@ if [[ $CCT_SHARE_MCP == true ]] && ! (( ${subcommands[(Ie)$1]} )) && [[ -r $HOME
     "$HOME/.claude.json" > "${mcp}.tmp.$$" \
     && mv "${mcp}.tmp.$$" "$mcp" || rm -f "${mcp}.tmp.$$")
   # Appended last: --mcp-config is variadic and would swallow a prompt argument.
-  exec $real "$@" --mcp-config "$mcp"
+  run_claude "$@" --mcp-config "$mcp"
 fi
-exec $real "$@"
+run_claude "$@"

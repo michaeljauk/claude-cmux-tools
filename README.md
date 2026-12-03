@@ -42,6 +42,10 @@ Edit `~/.config/claude-cmux-tools/config.zsh`. Every setting is described in tha
    cmux config set automation.claudeBinaryPath "\"$HOME/.local/bin/claude-router\""
    ```
 
+Inside a cmux tab the router starts Claude through cmux's Claude wrapper, like a plain `claude` typed
+there, so the session gets cmux's hooks: `cmux agent message`, the Feed and tab restore work for it.
+`CCT_NO_CMUX_WRAPPER=1` turns this off.
+
 Check a route without starting Claude: `CCT_DRY_RUN=1 claude-router`.
 To force an account for one run, use `CLAUDE_ACCOUNT=work claude`.
 
