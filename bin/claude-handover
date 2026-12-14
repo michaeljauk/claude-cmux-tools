@@ -102,6 +102,14 @@ fi
 if ! grep -qiE 'determinis' $prompt_file; then
   print -u2 'claude-handover: warning: prompt does not name the deterministic part: say which steps a script does and which need a model.'
 fi
+# Warn only: a brief should name a measurable bar early and ask for the best possible version explicitly.
+# Claude does the "go beyond the basics" version when a prompt asks for it, not by itself.
+if ! head -n 40 -- $prompt_file | grep -qiE '^[[:space:]]*(#+[[:space:]]*|[-*][[:space:]]+)?(\*\*)?(bar|target)(\*\*)?[[:space:]]*(:|\*\*:|$)'; then
+  print -u2 "claude-handover: warning: prompt names no bar: add a line 'Bar: <measurable target>' in the first 40 lines."
+fi
+if ! grep -qiE 'ambitio|beyond the basics|best possible|above and beyond' $prompt_file; then
+  print -u2 "claude-handover: warning: prompt does not ask for the best possible version: add 'Be ambitious: go beyond the basics.'"
+fi
 
 prompt_file=${prompt_file:A} cwd=${cwd:A}
 mkdir -p -m 700 $dir
